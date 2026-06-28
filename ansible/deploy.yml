@@ -1,0 +1,189 @@
+---
+# Ansible Playbook: Deploy Ollama TUI Monitor on Raspberry Pi 5
+# Usage: ansible-playbook -i inventory.ini deploy.yml --extra-vars "ollama_model=llama3.2"
+
+- name: Deploy Ollama TUI Monitor on Raspberry Pi 5
+  hosts: rpi
+  become: true
+  gather_facts: true
+
+  vars:
+    # --- Configurable Variables ---
+    # Override via --extra-vars "ollama_model=llama3.2:3b"
+    ollama_model: "llama3.2"
+
+    # Remote deployment directory (created under the ansible_user's home)
+    app_dest: "/home/{{ ansible_user }}/ollama-tui-monitor"
+
+    # Local path to the project source (relative to the playbook directory)
+    app_src: "../"
+
+    # Files to sync to the remote host (exclude venv, cache, git, etc.)
+    rsync_excludes:
+      - ".venv/"
+      - "__pycache__/"
+      - "*.pyc"
+      - ".git/"
+      - "ansible/"
+      - ".gitignore"
+
+  # -------------------------------------------------------------------------
+  # PRE-TASKS: System update & base dependencies
+  # -------------------------------------------------------------------------
+  pre_tasks:
+    - name: "System | Update apt cache"
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600   # Skip if cache is < 1 hour old
+
+    - name: "System | Upgrade all packages (apt upgrade)"
+      ansible.builtin.apt:
+        upgrade: dist
+        autoremove: true
+        autoclean: true
+
+    - name: "System | Install required system packages"
+      ansible.builtin.apt:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+          - curl
+          - rsync
+          - git
+        state: present
+
+  # -------------------------------------------------------------------------
+  # TASKS
+  # -------------------------------------------------------------------------
+  tasks:
+    # --- 1. Copy Application ---
+    - name: "App | Ensure destination directory exists"
+      ansible.builtin.file:
+        path: "{{ app_dest }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: "App | Sync project files to Raspberry Pi"
+      ansible.posix.synchronize:
+        src: "{{ app_src }}"
+        dest: "{{ app_dest }}/"
+        rsync_opts: "{{ rsync_excludes | map('regex_replace', '^(.*)$', '--exclude=\\1') | list }}"
+        delete: true   # Remove remote files not present locally
+      become: false    # synchronize uses the SSH user directly
+
+    - name: "App | Fix ownership of copied files"
+      ansible.builtin.file:
+        path: "{{ app_dest }}"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        recurse: true
+
+    # --- 2. Python Virtual Environment ---
+    - name: "Python | Create virtual environment"
+      ansible.builtin.command:
+        cmd: python3 -m venv "{{ app_dest }}/.venv"
+        creates: "{{ app_dest }}/.venv/bin/activate"   # Idempotent: skip if already exists
+      become: false
+      become_user: "{{ ansible_user }}"
+
+    - name: "Python | Upgrade pip inside venv"
+      ansible.builtin.pip:
+        name: pip
+        state: latest
+        virtualenv: "{{ app_dest }}/.venv"
+        virtualenv_python: python3
+      become: false
+      become_user: "{{ ansible_user }}"
+
+    - name: "Python | Install project dependencies from requirements.txt"
+      ansible.builtin.pip:
+        requirements: "{{ app_dest }}/requirements.txt"
+        virtualenv: "{{ app_dest }}/.venv"
+        virtualenv_python: python3
+      become: false
+      become_user: "{{ ansible_user }}"
+
+    # --- 3. Install Ollama ---
+    - name: "Ollama | Check if Ollama is already installed"
+      ansible.builtin.stat:
+        path: /usr/local/bin/ollama
+      register: ollama_binary
+
+    - name: "Ollama | Download and run official install script"
+      ansible.builtin.shell:
+        cmd: curl -fsSL https://ollama.com/install.sh | sh
+      when: not ollama_binary.stat.exists
+      register: ollama_install_result
+      changed_when: ollama_install_result.rc == 0
+
+    - name: "Ollama | Ensure ollama systemd service is enabled and started"
+      ansible.builtin.systemd:
+        name: ollama
+        enabled: true
+        state: started
+
+    - name: "Ollama | Wait for Ollama API to become available (port 11434)"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 11434
+        delay: 5
+        timeout: 60
+        msg: "Timed out waiting for Ollama API on port 11434"
+
+    # --- 4. Pull the specified Ollama model ---
+    - name: "Ollama | Pull model '{{ ollama_model }}'"
+      ansible.builtin.command:
+        cmd: /usr/local/bin/ollama pull "{{ ollama_model }}"
+      become: false
+      become_user: "{{ ansible_user }}"
+      register: ollama_pull_result
+      changed_when: "'already up to date' not in ollama_pull_result.stdout"
+      environment:
+        HOME: "/home/{{ ansible_user }}"
+
+    # --- 5. Install global 'ollama-monitor' command ---
+    - name: "CLI | Install 'ollama-monitor' wrapper script to /usr/local/bin"
+      ansible.builtin.copy:
+        dest: /usr/local/bin/ollama-monitor
+        mode: "0755"
+        owner: root
+        group: root
+        content: |
+          #!/usr/bin/env bash
+          # ollama-monitor — run the Ollama TUI Monitor from any location
+          # Installed by Ansible on {{ ansible_date_time.date }}
+          set -euo pipefail
+
+          APP_DIR="{{ app_dest }}"
+          VENV_PYTHON="${APP_DIR}/.venv/bin/python"
+
+          if [[ ! -x "${VENV_PYTHON}" ]]; then
+            echo "ERROR: Virtual environment not found at ${APP_DIR}/.venv" >&2
+            echo "       Re-run the Ansible playbook to set it up." >&2
+            exit 1
+          fi
+
+          exec "${VENV_PYTHON}" "${APP_DIR}/monitor.py" "$@"
+
+  # -------------------------------------------------------------------------
+  # POST-TASKS: Print summary
+  # -------------------------------------------------------------------------
+  post_tasks:
+    - name: "Summary | Print deployment info"
+      ansible.builtin.debug:
+        msg:
+          - "================================================="
+          - " Ollama TUI Monitor — Deployment Complete!"
+          - "================================================="
+          - "  Host       : {{ inventory_hostname }} ({{ ansible_host }})"
+          - "  App Dir    : {{ app_dest }}"
+          - "  Venv       : {{ app_dest }}/.venv"
+          - "  Ollama     : /usr/local/bin/ollama"
+          - "  Model      : {{ ollama_model }}"
+          - "-------------------------------------------------"
+          - "  Global command installed — run from anywhere:"
+          - "  $ ollama-monitor"
+          - "================================================="
